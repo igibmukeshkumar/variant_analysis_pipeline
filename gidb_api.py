@@ -23,6 +23,10 @@ DONE_FILE = STATE_DIR / "done.txt"              # one completed batch-hash per l
 USAGE_FILE = STATE_DIR / "usage.txt"            # single line: "YYYY-MM-DD,count"
 CAPPED_GENES_FILE = STATE_DIR / "genes_exceeding_cap.txt"  # genes >5,000 variants even when queried alone
 REGION_RE = re.compile(r"chr(\w+):(\d+)-(\d+)", re.I)
+VARIANT_RE = re.compile(r"chr\w+:\d+-[ACGTN]+-[ACGTN]+", re.I)
+RSID_RE = re.compile(r"rs\d+", re.I)
+MAX_RETRIES = 5  # a job failing this many times is logged and skipped, not retried forever
+SKIPPED_FILE = STATE_DIR / "skipped.txt"
 
 # Documented GI-DB response fields (from the API docs) — fixed, not discovered
 FIELDS = ["GIDB_ID", "CHROM", "POS", "REF", "ALT", "SYMBOL", "freq", "AN", "NS",
@@ -31,9 +35,14 @@ FIELDS = ["GIDB_ID", "CHROM", "POS", "REF", "ALT", "SYMBOL", "freq", "AN", "NS",
           "ClinVar", "ClinVar_CLNSIG", "ClinVar_CLNDN"]
 
 
-# Classifies an input line as a Region (chrN:start-end) or a Gene symbol
+# Classifies an input line. Only Gene and Region are real API query types —
+# Variant (chrN:pos-ref-alt) and rsID are website-only search modes, not supported here.
 def identify(x):
-    return "Region" if REGION_RE.fullmatch(x) else "Gene"
+    if REGION_RE.fullmatch(x):
+        return "Region"
+    if VARIANT_RE.fullmatch(x) or RSID_RE.fullmatch(x):
+        return "Unsupported"
+    return "Gene"
 
 
 # Splits a region into <=100kb pieces to satisfy the per-region size limit
@@ -132,6 +141,9 @@ def main(input_file, output_file):
     ))
     genes = [e for e in entries if identify(e) == "Gene"]
     regions = [e for e in entries if identify(e) == "Region"]
+    unsupported = [e for e in entries if identify(e) == "Unsupported"]
+    for e in unsupported:
+        print(f"Skipping (not a supported query type — no Variant/rsID endpoint): {e}")
 
     # Pre-split any region over 100kb before batching
     expanded_regions = []
@@ -147,6 +159,7 @@ def main(input_file, output_file):
 
     # Main loop: one job at a time, respecting the daily quota, auto-splitting capped regions
     session = requests.Session()
+    retries = {}  # job_key -> consecutive failure count, so a bad job can't loop forever
     today, count = load_usage()
     while pending:
         today, count = load_usage()
@@ -155,15 +168,23 @@ def main(input_file, output_file):
             continue
 
         job = pending[0]
+        key = job_key(job)
         try:
             results, count = fetch_batch(session, job, today, count)
-        except requests.RequestException as e:
-            print("Request error:", e)
+        except Exception as e:  # catch-all: nothing unexpected kills a multi-day run
+            print("Error:", e)
             time.sleep(15)
             continue
 
         if results is None:
-            print("Job incomplete or rate-limited, retrying shortly:", job)
+            retries[key] = retries.get(key, 0) + 1
+            if retries[key] >= MAX_RETRIES:
+                pending.pop(0)
+                with open(SKIPPED_FILE, "a") as f:
+                    f.write(f"{job}\n")
+                print(f"Giving up on {job} after {MAX_RETRIES} failed attempts — logged to {SKIPPED_FILE}")
+                continue
+            print(f"Job incomplete or rate-limited ({retries[key]}/{MAX_RETRIES}), retrying shortly:", job)
             time.sleep(10)
             continue
 
